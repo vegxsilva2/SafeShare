@@ -35,6 +35,13 @@ from pathlib import Path
 #: Refuse to load files larger than this (the whole file is processed in memory).
 MAX_FILE_SIZE = 256 * 1024 * 1024
 
+#: [0.2.1 · FIX 4] Refuse files with more marker segments than this. A real
+#: photo has a few dozen (a progressive JPEG with many scans or a large ICC
+#: profile split in 64 KiB chunks stays well below 1,000). Without a limit a
+#: hostile 19 MB file made of 4-byte APP segments (3.3 million of them) took
+#: 14 s and about 1 GB of memory, because every segment becomes a Python object.
+MAX_SEGMENTS = 10_000
+
 
 class JPEGFormatError(ValueError):
     """Raised when the input does not look like a supported JPEG stream."""
@@ -420,6 +427,13 @@ def parse_jpeg(data: bytes) -> ParsedJPEG:
     previous_end = 2
     eoi_end = None
     for marker in _iter_markers(data):
+        # [0.2.1 · FIX 4] Checked while iterating (the iterator is lazy), so the
+        # work and memory spent on a hostile file stop at MAX_SEGMENTS objects.
+        if len(markers) >= MAX_SEGMENTS:
+            raise JPEGFormatError(
+                f"The file has too many JPEG segments (more than {MAX_SEGMENTS:,}); "
+                "it is not a normal photo and was not processed."
+            )
         markers.append(Marker(marker.code, marker.start, marker.end, marker.payload, previous_end))
         previous_end = marker.end
         if marker.code == 0xD9:

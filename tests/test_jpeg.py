@@ -76,6 +76,31 @@ class StructureTests(unittest.TestCase):
         self.assertFalse(any(0xD0 <= m.code <= 0xD7 for m in parsed.markers))
         self.assertIn(0xDD, [m.code for m in parsed.markers])
 
+    # --- [0.2.1 · FIX 4] hostile files with millions of tiny segments ---
+    def test_segment_count_limit_stops_hostile_files_quickly(self):
+        import time
+
+        from safeshare.jpeg import MAX_SEGMENTS
+
+        tiny = b"\xff\xe0\x00\x04\x00\x00"
+        hostile = BASE[:2] + tiny * 300_000 + BASE[2:]  # 1.8 MB, 300k segments
+        start = time.perf_counter()
+        with self.assertRaisesRegex(JPEGFormatError, "too many JPEG segments"):
+            parse_jpeg(hostile)
+        self.assertLess(time.perf_counter() - start, 1.0)
+        # Right at the limit is still fine (the file's own markers count too).
+        own = len(parse_jpeg(BASE).markers)
+        ok = BASE[:2] + tiny * (MAX_SEGMENTS - own) + BASE[2:]
+        self.assertEqual(len(parse_jpeg(ok).markers), MAX_SEGMENTS)
+        with self.assertRaises(JPEGFormatError):
+            parse_jpeg(BASE[:2] + tiny * (MAX_SEGMENTS - own + 1) + BASE[2:])
+
+    def test_many_legitimate_icc_chunks_are_accepted(self):
+        chunks = b"".join(
+            segment(0xE2, b"ICC_PROFILE\x00" + bytes([i, 200]) + b"\x00" * 60000) for i in range(1, 201)
+        )
+        self.assertEqual(inspect_bytes(insert_after_soi(BASE, chunks)).markers.count("ICC profile"), 1)
+
     def test_file_size_limit(self):
         from unittest import mock
 
