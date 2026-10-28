@@ -1,5 +1,7 @@
 """Sanitization, verification and file-writing tests."""
 import hashlib
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -373,6 +375,34 @@ class FileTests(unittest.TestCase):
         self.assertTrue(self.output.exists())
         self.assertEqual(self.leftovers(), ["input.jpg", "output.jpg"])
 
+    # --- [0.2.1 · FIX 5] the copy must never be more open than the original ---
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_copy_never_has_looser_permissions_than_the_original(self):
+        cases = [
+            # (source mode, umask, expected copy mode, why)
+            (0o600, 0o022, 0o600, "private photo stays private"),
+            (0o644, 0o022, 0o644, "ordinary photo is unchanged"),
+            (0o755, 0o022, 0o644, "execute bit is not copied"),
+            (0o400, 0o022, 0o600, "read-only original: copy stays writable for the owner"),
+            (0o666, 0o077, 0o600, "the umask can still make it stricter"),
+        ]
+        old_umask = os.umask(0)
+        self.addCleanup(os.umask, old_umask)
+        for index, (source_mode, umask, expected, why) in enumerate(cases):
+            with self.subTest(why=why):
+                os.umask(umask)
+                self.source.chmod(source_mode)
+                target = self.root / f"perm{index}.jpg"
+                sanitize_jpeg(self.source, target)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), expected, oct(source_mode))
+        self.assertFalse([name for name in self.leftovers() if name.endswith(".tmp")])  # no temp files left
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_special_bits_are_never_copied(self):
+        self.source.chmod(0o4755)  # setuid on a photo makes no sense; must not propagate
+        sanitize_jpeg(self.source, self.output)
+        self.assertEqual(stat.S_IMODE(self.output.stat().st_mode) & 0o7000, 0)
+
     def test_creates_missing_output_folder(self):
         target = self.root / "nested" / "dir" / "out.jpg"
         sanitize_jpeg(self.source, target)
@@ -381,8 +411,8 @@ class FileTests(unittest.TestCase):
     def test_disk_content_is_checked_after_writing(self):
         real_write = jpeg._write_new_file_atomically
 
-        def tampering(destination, data):
-            real_write(destination, data + b"X")
+        def tampering(destination, data, *args, **kwargs):
+            real_write(destination, data + b"X", *args, **kwargs)
 
         with mock.patch.object(jpeg, "_write_new_file_atomically", tampering):
             with self.assertRaises(VerificationError):

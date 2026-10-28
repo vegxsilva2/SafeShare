@@ -27,6 +27,7 @@ import hashlib
 import os
 import re
 import secrets
+import stat
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum
@@ -1033,7 +1034,27 @@ def sanitize_bytes(
     return output, result
 
 
-def _write_new_file_atomically(destination: Path, data: bytes) -> None:
+def _copy_permissions(source: Path) -> int:
+    """Permission bits for the sanitized copy, derived from the original.
+
+    [0.2.1 · FIX 5] The copy used to be created with a fixed 0o666 (before the
+    umask), so a private photo with mode 0600 became 0644: readable by every
+    other user of the machine. For a privacy tool the copy must never be more
+    open than the original. Details:
+
+    * only the read/write bits are copied (``& 0o666``): a photo should not
+      become executable (common on FAT/NTFS mounts that report 0755) and
+      setuid/setgid/sticky bits are never propagated;
+    * the owner write bit is forced on (``| 0o200``): the temporary file is
+      written through the descriptor ``os.open`` returns, and a read-only
+      copy would also be awkward to delete (and cannot be removed on Windows);
+    * ``os.open`` still applies the user's umask on top, so the copy can only
+      become stricter, never looser, than the original.
+    """
+    return (stat.S_IMODE(source.stat().st_mode) & 0o666) | 0o200
+
+
+def _write_new_file_atomically(destination: Path, data: bytes, mode: int = 0o666) -> None:
     """Write *data* to *destination* without ever exposing a partial file.
 
     The bytes go to a temporary file in the same folder first. The final step
@@ -1043,7 +1064,7 @@ def _write_new_file_atomically(destination: Path, data: bytes) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp = destination.with_name(f".{destination.name}.{secrets.token_hex(6)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(temp, flags, 0o666)
+    fd = os.open(temp, flags, mode)  # [0.2.1 · FIX 5] was a hard-coded 0o666
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -1076,7 +1097,7 @@ def sanitize_jpeg(
     data = _read_source(src)
     # Everything is validated and verified in memory before touching the disk.
     output, result = sanitize_bytes(data, options, path=str(src))
-    _write_new_file_atomically(dst, output)
+    _write_new_file_atomically(dst, output, mode=_copy_permissions(src))  # [0.2.1 · FIX 5]
 
     written = hashlib.sha256(dst.read_bytes()).hexdigest()
     if written != result.verification.output_sha256:
