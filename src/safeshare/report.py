@@ -40,7 +40,10 @@ def format_inspection(result: Inspection, title: str = "Inspection") -> str:
     if result.extra_details:
         lines += ["", "Other embedded details:"]
         lines += [f"  • {item}" for item in result.extra_details]
-    if result.trailing:
+    if result.trailing and result.trailing.harmless:
+        # [0.2.1 · FIX 6] one calm line instead of a warning block
+        lines += ["", f"After the image: {result.trailing.size:,} bytes of zero padding (harmless)."]
+    elif result.trailing:
         lines += [
             "",
             f"Data stored after the end of the image ({result.trailing.size:,} bytes):",

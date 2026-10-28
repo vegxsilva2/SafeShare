@@ -43,6 +43,13 @@ class ReportTests(unittest.TestCase):
                          "Data stored after the end of the image", "SHA-256:", "private comment"):
             self.assertIn(expected, report)
 
+    def test_zero_padding_gets_a_calm_one_line_report(self):
+        # [0.2.1 · FIX 6]
+        report = format_inspection(inspect_bytes(fixture("rgb_baseline.jpg") + b"\x00" * 64))
+        self.assertIn("zero padding (harmless)", report)
+        self.assertNotIn("Data stored after the end of the image", report)
+        self.assertIn("None of the known risks", report)
+
     def test_clean_report_says_nothing_found(self):
         out, _ = sanitize_bytes(dirty(), SanitizeOptions(PrivacyMode.MAXIMUM))
         report = format_inspection(inspect_bytes(out))

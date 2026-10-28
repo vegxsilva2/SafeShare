@@ -127,8 +127,13 @@ class TrailingDataTests(unittest.TestCase):
                 self.assertEqual(result.trailing.offset, len(BASE))
                 self.assertEqual(result.trailing.size, len(tail))
                 self.assertTrue(any(expected in kind for kind in result.trailing.kinds), result.trailing.kinds)
-                self.assertTrue(any("appended" in flag for flag in result.risk_flags))
-                self.assertTrue(result.has_metadata)
+                # [0.2.1 · FIX 6] zero padding is reported but is not a privacy risk
+                self.assertEqual(result.trailing.harmless, label == "padding")
+                self.assertEqual(any("appended" in flag for flag in result.risk_flags), label != "padding")
+                # (the fixture itself carries a JFIF header, so use a clean base for this one)
+                from safeshare.jpeg import PrivacyMode, SanitizeOptions, sanitize_bytes
+                clean_base = sanitize_bytes(BASE, SanitizeOptions(PrivacyMode.MAXIMUM))[0]
+                self.assertEqual(inspect_bytes(clean_base + tail).has_metadata, label != "padding")
 
     def test_clean_file_has_no_trailing_data(self):
         self.assertIsNone(inspect_bytes(BASE).trailing)

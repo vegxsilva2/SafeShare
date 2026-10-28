@@ -162,6 +162,18 @@ class TrailingTests(unittest.TestCase):
         self.assertIsNotNone(inspect_bytes(out).trailing)
         self.assertTrue(any("kept at your request" in note for note in result.notes))
 
+    # --- [0.2.1 · FIX 6] zero padding: no scary notes ---
+    def test_zero_padding_is_removed_without_alarming_notes(self):
+        for options in (SanitizeOptions(strip_trailing_data=True), SanitizeOptions(strip_trailing_data=False)):
+            with self.subTest(strip=options.strip_trailing_data):
+                _, result = sanitize_bytes(BASE + b"\x00" * 128, options)
+                self.assertTrue(result.verification.passed)
+                self.assertEqual(result.notes, [])
+
+    def test_removing_embedded_images_explains_possible_hdr_or_depth_loss(self):
+        _, result = sanitize_bytes(BASE + self.TAIL, BAL)
+        self.assertTrue(any("HDR" in note and "gain map" in note for note in result.notes))
+
     def test_motion_photo_like_file_is_now_processable(self):
         data = dirty(tail=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096)
         out, _ = sanitize_bytes(data, MAX)

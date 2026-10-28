@@ -99,6 +99,16 @@ class TrailingData:
     size: int
     kinds: list[str]
 
+    @property
+    def harmless(self) -> bool:
+        """[0.2.1 · FIX 6] True when the bytes after the image are only zero padding.
+
+        Some cameras and editors pad files with zeros. That cannot hide
+        anything, so it must not be presented to the user as a privacy risk.
+        (It is still removed by default, to keep the output minimal.)
+        """
+        return self.kinds == ["zero padding"]
+
 
 @dataclass
 class Inspection:
@@ -117,7 +127,8 @@ class Inspection:
 
     @property
     def has_metadata(self) -> bool:
-        return bool(self.markers or self.exif_tags or self.trailing)
+        # [0.2.1 · FIX 6] harmless zero padding does not count as metadata
+        return bool(self.markers or self.exif_tags or (self.trailing and not self.trailing.harmless))
 
 
 @dataclass
@@ -468,7 +479,11 @@ def _classify_trailing(tail: bytes) -> list[str]:
     kinds: list[str] = []
     embedded = tail.count(b"\xff\xd8\xff")
     if embedded:
-        kinds.append(f"{embedded} embedded JPEG image(s) (preview, depth map or MPF secondary image)")
+        # [0.2.1] "HDR gain map" added: Ultra HDR photos store it as a second
+        # JPEG after the primary image, so users should know what it is.
+        kinds.append(
+            f"{embedded} embedded JPEG image(s) (preview, HDR gain map, depth map or MPF secondary image)"
+        )
     ftyp = tail.find(b"ftyp")
     if 0 < ftyp <= len(tail) - 4:
         kinds.append("embedded video (e.g. Motion Photo)")
@@ -739,7 +754,8 @@ def _inspect_parsed(parsed: ParsedJPEG, path: str) -> Inspection:
     if parsed.trailing_size:
         tail = parsed.data[parsed.eoi_end:]
         trailing = TrailingData(parsed.eoi_end, parsed.trailing_size, _classify_trailing(tail))
-        risks.add(f"Data appended after the image ({parsed.trailing_size:,} bytes)")
+        if not trailing.harmless:  # [0.2.1 · FIX 6] zero padding is not a risk
+            risks.add(f"Data appended after the image ({parsed.trailing_size:,} bytes)")
 
     return Inspection(
         path=path,
@@ -858,15 +874,26 @@ def _build_sanitized(
 
     if parsed.trailing_size:
         tail = data[parsed.eoi_end:]
+        tail_kinds = _classify_trailing(tail)
         if options.strip_trailing_data:
-            kinds = "; ".join(_classify_trailing(tail))
-            removed[f"data after the image ({parsed.trailing_size:,} bytes: {kinds})"] += 1
+            removed[f"data after the image ({parsed.trailing_size:,} bytes: {'; '.join(tail_kinds)})"] += 1
+            if tail_kinds != ["zero padding"]:
+                # [0.2.1] Be upfront about a possible side effect. Embedded images
+                # or video are exactly what hides private content, so removing
+                # them is the point, but the user should know what else they were.
+                # (Worded with "if": this version cannot tell which kind it was.)
+                notes.append(
+                    "The removed data contained embedded image(s) or video. If this photo had an HDR "
+                    "gain map, a depth map (portrait mode) or a Motion Photo clip, those are gone: it "
+                    "now displays as a normal still photo. The picture itself is unchanged."
+                )
         else:
             parts.append(tail)
-            notes.append(
-                f"Data appended after the image ({parsed.trailing_size:,} bytes) was kept at "
-                "your request. It may contain hidden or private content."
-            )
+            if tail_kinds != ["zero padding"]:  # [0.2.1 · FIX 6] no scary note for plain padding
+                notes.append(
+                    f"Data appended after the image ({parsed.trailing_size:,} bytes) was kept at "
+                    "your request. It may contain hidden or private content."
+                )
 
     if rebuilt_orientation:
         notes.append(
