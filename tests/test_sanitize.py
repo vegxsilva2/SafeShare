@@ -194,15 +194,58 @@ class VerificationTests(unittest.TestCase):
         self.assertFalse(ctx.exception.result.verification.pixel_identical)
 
     def test_raw_signature_scan_is_independent_of_the_parser(self):
-        # A comment placed *inside* entropy-less padding would be invisible to the
-        # marker parser; the raw scan still flags the XMP namespace string.
+        # Bytes smuggled into the image data are invisible to the marker
+        # classification (they are not a segment), but the raw scan flags them.
         def sneaky(parsed, before, options):
-            return parsed.data[: parsed.eoi_end] + b"http://ns.adobe.com/hidden", [], []
+            sos_end = next(m.end for m in parsed.markers if m.code == 0xDA)
+            smuggled = parsed.data[:sos_end] + b"http://ns.adobe.com/hidden" + parsed.data[sos_end:parsed.eoi_end]
+            return smuggled, [], []
 
         with mock.patch.object(jpeg, "_build_sanitized", sneaky):
             with self.assertRaises(VerificationError) as ctx:
-                sanitize_bytes(BASE, SanitizeOptions(strip_trailing_data=False))
-        self.assertTrue(ctx.exception.result.verification.signature_hits)
+                sanitize_bytes(BASE, MAX)
+        # (the fake builder also left the source's JFIF header in, hence assertIn)
+        self.assertIn("XMP / Adobe namespace", ctx.exception.result.verification.signature_hits)
+
+    # --- [0.2.1 · FIX 1] kept trailing data no longer triggers false alarms ---
+    def test_kept_trailer_with_real_signatures_is_accepted(self):
+        trailers = {
+            "MPF secondary image with EXIF": b"\xff\xd8" + segment(0xE1, helpers.rich_exif()) + b"\xff\xd9",
+            "video with XMP": b"\x00\x00\x00\x18ftypmp42<x:xmpmeta xmlns:x='http://ns.adobe.com/x/'/>",
+        }
+        for name, tail in trailers.items():
+            with self.subTest(name=name):
+                out, result = sanitize_bytes(BASE + tail, SanitizeOptions(strip_trailing_data=False))
+                self.assertTrue(result.verification.passed)
+                self.assertTrue(out.endswith(tail))
+
+    def test_altered_kept_trailer_is_caught(self):
+        def alter(parsed, before, options):
+            return parsed.data[: parsed.eoi_end] + b"NOT-THE-ORIGINAL-TRAILER", [], []
+
+        with mock.patch.object(jpeg, "_build_sanitized", alter):
+            with self.assertRaises(VerificationError) as ctx:
+                sanitize_bytes(BASE + b"original trailer", SanitizeOptions(strip_trailing_data=False))
+        self.assertIn("kept trailing data differs", "; ".join(ctx.exception.result.verification.residual))
+
+    # --- [0.2.1 · FIX 2] ICC text that looks like a signature is not a leak ---
+    def test_icc_profile_text_mentioning_adobe_url_is_not_a_false_alarm(self):
+        icc = b"ICC_PROFILE\x00\x01\x01" + b"\x00" * 100 + b"see http://ns.adobe.com/photoshop/1.0/" + b"\x00" * 20
+        data = insert_after_soi(BASE, segment(0xE2, icc))
+        out, result = sanitize_bytes(data, BAL)
+        self.assertTrue(result.verification.passed)
+        self.assertIn(icc, out)  # kept unchanged, as documented for Balanced mode
+        out_max, _ = sanitize_bytes(data, MAX)
+        self.assertNotIn(b"ns.adobe.com", out_max)
+
+    def test_signature_inside_an_unexpected_segment_is_still_caught(self):
+        def leaky(parsed, before, options):
+            return insert_after_soi(parsed.data[: parsed.eoi_end], segment(0xE9, b"Exif\x00\x00x")), [], []
+
+        with mock.patch.object(jpeg, "_build_sanitized", leaky):
+            with self.assertRaises(VerificationError) as ctx:
+                sanitize_bytes(BASE, BAL)
+        self.assertIn("EXIF header", ctx.exception.result.verification.signature_hits)
 
     def test_unparseable_output_is_rejected(self):
         with mock.patch.object(jpeg, "_build_sanitized", lambda *a: (b"garbage", [], [])):

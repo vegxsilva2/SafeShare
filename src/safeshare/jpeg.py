@@ -892,32 +892,51 @@ def _verify(
     after: Inspection,
     out_parsed: ParsedJPEG,
     options: SanitizeOptions,
+    source: ParsedJPEG,
 ) -> Verification:
     balanced = options.mode is PrivacyMode.BALANCED
     components = _components(out_parsed)
     residual: list[str] = []
-    allowed_exif = 0
-    allowed_icc = 0
+
+    # [0.2.1 · FIX 1 + 2] The raw signature scan used to run over the WHOLE
+    # output and then subtract the number of "expected" EXIF/ICC headers. That
+    # produced two false alarms that blocked legitimate files:
+    #   * FIX 1 - with "keep data after the image" the kept trailer (a Motion
+    #     Photo video, an MPF secondary JPEG with its own EXIF, ...) legitimately
+    #     contains signatures, so verification always failed.
+    #   * FIX 2 - a kept ICC profile may mention e.g. "http://ns.adobe.com" in
+    #     its own text, which was reported as leaked XMP.
+    # Now we build a "scan view": every byte of the output EXCEPT the payloads
+    # SafeShare deliberately kept (ICC profile, minimal EXIF, rebuilt Adobe flag)
+    # and the trailer the user chose to keep. Those are checked by other means
+    # (structure check below, colour digest in FIX 3, byte-for-byte trailer
+    # comparison). Everything else - entropy-coded data, the gaps between
+    # segments, structural segments and ANY segment we did not expect - is
+    # scanned, and nothing is "expected" to contain a signature any more.
+    scan_view = bytearray()
     for marker in out_parsed.markers:
+        scan_view += output[marker.gap_start:marker.start]  # image data before the marker
         if marker.code in _STRUCTURAL:
+            scan_view += output[marker.start:marker.end]
             continue
         if _is_canonical_adobe(marker, components):
             continue
-        if balanced and _is_icc(marker):
-            allowed_icc += 1
-            continue
-        if balanced and _is_minimal_exif(marker):
-            allowed_exif += 1
+        if balanced and (_is_icc(marker) or _is_minimal_exif(marker)):
             continue
         residual.append(_primary_label(marker))
-    if options.strip_trailing_data and out_parsed.trailing_size:
-        residual.append("data after the image")
+        scan_view += output[marker.start:marker.end]  # unexpected segment: must be clean
 
-    # Independent of the marker parser: scan the raw bytes for known signatures.
-    expected = {b"Exif\x00\x00": allowed_exif, b"ICC_PROFILE\x00": allowed_icc}
+    if options.strip_trailing_data:
+        if out_parsed.trailing_size:
+            residual.append("data after the image")
+    elif output[out_parsed.eoi_end:] != source.data[source.eoi_end:]:
+        # [0.2.1 · FIX 1] The kept trailer is not scanned, so make sure it is
+        # exactly what the source had: SafeShare must not alter or add to it.
+        residual.append("kept trailing data differs from the source")
+
     hits = []
     for signature, label in _SIGNATURES:
-        if output.count(signature) > expected.get(signature, 0):
+        if signature in scan_view:
             hits.append(label)
 
     return Verification(
@@ -943,7 +962,7 @@ def sanitize_bytes(
     except JPEGFormatError as exc:
         raise VerificationError(f"The sanitized output could not be parsed: {exc}") from exc
     after = _inspect_parsed(out_parsed, "")
-    verification = _verify(output, before, after, out_parsed, options)
+    verification = _verify(output, before, after, out_parsed, options, parsed)
     result = SanitizeResult(before, after, verification, removed, notes, options)
     if not verification.passed:
         raise VerificationError(
