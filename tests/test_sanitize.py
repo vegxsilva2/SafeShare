@@ -247,6 +247,44 @@ class VerificationTests(unittest.TestCase):
                 sanitize_bytes(BASE, BAL)
         self.assertIn("EXIF header", ctx.exception.result.verification.signature_hits)
 
+    # --- [0.2.1 · FIX 3] colour-affecting data that is KEPT is now verified ---
+    def test_changed_adobe_transform_byte_is_caught(self):
+        real = jpeg._build_sanitized
+
+        def flip(parsed, before, options):
+            out, removed, notes = real(parsed, before, options)
+            i = out.index(b"Adobe\x00\x64\x00\x00\x00\x00") + 11  # transform byte
+            return out[:i] + bytes([out[i] ^ 0x02]) + out[i + 1:], removed, notes
+
+        with mock.patch.object(jpeg, "_build_sanitized", flip):
+            for options in (MAX, BAL):
+                with self.subTest(mode=options.mode):
+                    with self.assertRaises(VerificationError) as ctx:
+                        sanitize_bytes(fixture("cmyk_adobe.jpg"), options)
+                    verification = ctx.exception.result.verification
+                    self.assertTrue(verification.pixel_identical)  # the old check alone would have passed
+                    self.assertFalse(verification.colour_identical)
+
+    def test_changed_icc_profile_is_caught_in_balanced_mode(self):
+        real = jpeg._build_sanitized
+
+        def tamper(parsed, before, options):
+            out, removed, notes = real(parsed, before, options)
+            i = out.index(b"ICC_PROFILE\x00") + 20
+            return out[:i] + bytes([out[i] ^ 0x01]) + out[i + 1:], removed, notes
+
+        with mock.patch.object(jpeg, "_build_sanitized", tamper):
+            with self.assertRaises(VerificationError) as ctx:
+                sanitize_bytes(fixture("rgb_icc.jpg"), BAL)
+        self.assertFalse(ctx.exception.result.verification.colour_identical)
+
+    def test_colour_check_passes_normally_and_ignores_removed_icc_in_maximum(self):
+        for options in (MAX, BAL):
+            for name in ("rgb_icc.jpg", "cmyk_adobe.jpg", "gray.jpg"):
+                with self.subTest(mode=options.mode, name=name):
+                    _, result = sanitize_bytes(fixture(name), options)
+                    self.assertTrue(result.verification.colour_identical)
+
     def test_unparseable_output_is_rejected(self):
         with mock.patch.object(jpeg, "_build_sanitized", lambda *a: (b"garbage", [], [])):
             with self.assertRaises(VerificationError):

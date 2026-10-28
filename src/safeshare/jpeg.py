@@ -120,15 +120,26 @@ class Verification:
     image_digest: str
     residual: list[str] = field(default_factory=list)
     signature_hits: list[str] = field(default_factory=list)
+    # [0.2.1 · FIX 3] True when everything we KEEP that influences colours
+    # (Adobe colour-transform flag, and the ICC profile in Balanced mode) is
+    # identical to the source. Defaults to True so older callers keep working.
+    colour_identical: bool = True
 
     @property
     def passed(self) -> bool:
-        return self.pixel_identical and not self.residual and not self.signature_hits
+        return (
+            self.pixel_identical
+            and self.colour_identical
+            and not self.residual
+            and not self.signature_hits
+        )
 
     def problems(self) -> list[str]:
         found = []
         if not self.pixel_identical:
             found.append("image data differs from the source")
+        if not self.colour_identical:
+            found.append("colour data (ICC profile / Adobe flag) differs from the source")
         found.extend(f"disallowed content remains: {item}" for item in self.residual)
         found.extend(f"raw signature found in output: {item}" for item in self.signature_hits)
         return found
@@ -886,6 +897,34 @@ _SIGNATURES = (
 )
 
 
+def _colour_digest(parsed: ParsedJPEG, include_icc: bool) -> str:
+    """SHA-256 over the kept, non-structural data that changes how colours look.
+
+    [0.2.1 · FIX 3] ``_image_digest`` only covers the structural segments and
+    the compressed image data, so it could not notice a change to the two
+    things we deliberately keep outside of that set:
+
+    * the Adobe APP14 colour-transform byte (wrong value = wrong RGB/CMYK
+      colours; we verified that altering it still gave a PASS), and
+    * the ICC profile (kept unchanged in Balanced mode).
+
+    It is computed with the very same selection rules the sanitizer uses
+    (first Adobe candidate, every ICC segment in file order), once on the
+    source and once on the output; both must match.
+    """
+    digest = hashlib.sha256()
+    components = _components(parsed)
+    for marker in parsed.markers:
+        if marker.code not in _STRUCTURAL and _is_adobe_candidate(marker, components):
+            digest.update(b"adobe-transform:" + marker.payload[11:12])
+            break
+    if include_icc:
+        for marker in parsed.markers:
+            if _is_icc(marker):
+                digest.update(b"icc:" + len(marker.payload).to_bytes(4, "big") + marker.payload)
+    return digest.hexdigest()
+
+
 def _verify(
     output: bytes,
     before: Inspection,
@@ -939,6 +978,13 @@ def _verify(
         if signature in scan_view:
             hits.append(label)
 
+    # [0.2.1 · FIX 3] In Maximum mode the ICC profile is removed on purpose, so
+    # it is excluded from BOTH digests; the structure check above already
+    # guarantees none is left in the output.
+    colour_identical = (
+        _colour_digest(source, include_icc=balanced) == _colour_digest(out_parsed, include_icc=balanced)
+    )
+
     return Verification(
         pixel_identical=before.image_digest == after.image_digest,
         source_sha256=before.sha256,
@@ -946,6 +992,7 @@ def _verify(
         image_digest=after.image_digest,
         residual=sorted(set(residual)),
         signature_hits=hits,
+        colour_identical=colour_identical,
     )
 
 

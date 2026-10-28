@@ -85,6 +85,9 @@ def format_sanitization(result: SanitizeResult) -> str:
         "",
         "Verification (done before the file was written):",
         _check(check.pixel_identical, "Image data is byte-for-byte identical to the original."),
+        # [0.2.1 · FIX 3] shown to the user because it is now part of the proof
+        _check(check.colour_identical,
+               "Colour information that was kept (Adobe flag; ICC profile in Balanced mode) is unchanged."),
         _check(not check.residual, "No metadata segments other than the allowed ones remain."),
         _check(not check.signature_hits, "A raw byte scan (independent of the parser) found no metadata signatures."),
         "",
