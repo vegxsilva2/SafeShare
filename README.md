@@ -8,7 +8,7 @@ Everything runs locally. There is no telemetry and no network code (a test enfor
 
 ## Current status
 
-Version 0.2.0 supports **JPEG only**. PNG, PDF and Office documents are not supported yet. See [CHANGELOG.md](CHANGELOG.md) for what changed since the first scaffold.
+Version 0.2.1 supports **JPEG only**. PNG, PDF and Office documents are not supported yet. See [CHANGELOG.md](CHANGELOG.md) for what changed since the first scaffold.
 
 ## What it does
 
@@ -85,7 +85,7 @@ Exit codes: `0` success, `1` error (invalid file, file exists, ...), `2` usage e
 python -m unittest discover -s tests -v
 ```
 
-The suite covers malformed and truncated files, real JPEG fixtures (baseline, progressive, grayscale, restart markers, ICC, CMYK/Adobe), synthesised EXIF/XMP/MPF metadata, deterministic fuzzing of thousands of corrupted files, verification failures, atomic writes, the CLI, and a check that processing works with the network blocked. If Pillow happens to be installed, tests also decode the original and sanitized files and compare the pixels. Pillow is never required.
+The suite covers malformed and truncated files, real JPEG fixtures (baseline, progressive, grayscale, restart markers, ICC, CMYK/Adobe), synthesised EXIF/XMP/MPF metadata, deterministic fuzzing of thousands of corrupted files, verification failures, atomic writes and file permissions, the CLI, a headless smoke test of the desktop window (with fake GUI modules, so it runs without a display), and a check that processing works with the network blocked. If Pillow happens to be installed, tests also decode the original and sanitized files and compare the pixels. Pillow is never required.
 
 ## Important limitations
 
@@ -94,7 +94,10 @@ The suite covers malformed and truncated files, real JPEG fixtures (baseline, pr
 - MakerNote blocks are removed but their contents are not decoded; the report only says they *may* contain serial numbers.
 - The ICC profile kept in Balanced mode normally describes colours only, but a profile's description text can name a device. Use Maximum privacy to drop it.
 - File names and file-system dates are not changed.
-- Files with malformed marker sequences, truncated segments, invalid lengths or a missing EOI marker are rejected rather than repaired. Files above 256 MiB are rejected.
+- Files with malformed marker sequences, truncated segments, invalid lengths or a missing EOI marker are rejected rather than repaired. Files above 256 MiB or with more than 10,000 JPEG segments are rejected.
+- Removing data stored after the image also removes anything useful in it: an HDR gain map, a portrait-mode depth map or a Motion Photo clip. The picture is unchanged and displays as a normal still photo. The report says so whenever this happens.
+- The copy inherits the original's read/write permissions (never looser, never executable).
+- The desktop window is covered by automated wiring tests, not by visual tests. Its appearance has to be checked by hand.
 
 ## License
 

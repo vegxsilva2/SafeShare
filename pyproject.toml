@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "safeshare"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local-first JPEG metadata inspection, sanitization and verification"
 readme = "README.md"
 requires-python = ">=3.10"
