@@ -27,6 +27,7 @@ import hashlib
 import os
 import re
 import secrets
+import stat
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum
@@ -34,6 +35,13 @@ from pathlib import Path
 
 #: Refuse to load files larger than this (the whole file is processed in memory).
 MAX_FILE_SIZE = 256 * 1024 * 1024
+
+#: [0.2.1 · FIX 4] Refuse files with more marker segments than this. A real
+#: photo has a few dozen (a progressive JPEG with many scans or a large ICC
+#: profile split in 64 KiB chunks stays well below 1,000). Without a limit a
+#: hostile 19 MB file made of 4-byte APP segments (3.3 million of them) took
+#: 14 s and about 1 GB of memory, because every segment becomes a Python object.
+MAX_SEGMENTS = 10_000
 
 
 class JPEGFormatError(ValueError):
@@ -91,6 +99,16 @@ class TrailingData:
     size: int
     kinds: list[str]
 
+    @property
+    def harmless(self) -> bool:
+        """[0.2.1 · FIX 6] True when the bytes after the image are only zero padding.
+
+        Some cameras and editors pad files with zeros. That cannot hide
+        anything, so it must not be presented to the user as a privacy risk.
+        (It is still removed by default, to keep the output minimal.)
+        """
+        return self.kinds == ["zero padding"]
+
 
 @dataclass
 class Inspection:
@@ -109,7 +127,8 @@ class Inspection:
 
     @property
     def has_metadata(self) -> bool:
-        return bool(self.markers or self.exif_tags or self.trailing)
+        # [0.2.1 · FIX 6] harmless zero padding does not count as metadata
+        return bool(self.markers or self.exif_tags or (self.trailing and not self.trailing.harmless))
 
 
 @dataclass
@@ -120,15 +139,26 @@ class Verification:
     image_digest: str
     residual: list[str] = field(default_factory=list)
     signature_hits: list[str] = field(default_factory=list)
+    # [0.2.1 · FIX 3] True when everything we KEEP that influences colours
+    # (Adobe colour-transform flag, and the ICC profile in Balanced mode) is
+    # identical to the source. Defaults to True so older callers keep working.
+    colour_identical: bool = True
 
     @property
     def passed(self) -> bool:
-        return self.pixel_identical and not self.residual and not self.signature_hits
+        return (
+            self.pixel_identical
+            and self.colour_identical
+            and not self.residual
+            and not self.signature_hits
+        )
 
     def problems(self) -> list[str]:
         found = []
         if not self.pixel_identical:
             found.append("image data differs from the source")
+        if not self.colour_identical:
+            found.append("colour data (ICC profile / Adobe flag) differs from the source")
         found.extend(f"disallowed content remains: {item}" for item in self.residual)
         found.extend(f"raw signature found in output: {item}" for item in self.signature_hits)
         return found
@@ -409,6 +439,13 @@ def parse_jpeg(data: bytes) -> ParsedJPEG:
     previous_end = 2
     eoi_end = None
     for marker in _iter_markers(data):
+        # [0.2.1 · FIX 4] Checked while iterating (the iterator is lazy), so the
+        # work and memory spent on a hostile file stop at MAX_SEGMENTS objects.
+        if len(markers) >= MAX_SEGMENTS:
+            raise JPEGFormatError(
+                f"The file has too many JPEG segments (more than {MAX_SEGMENTS:,}); "
+                "it is not a normal photo and was not processed."
+            )
         markers.append(Marker(marker.code, marker.start, marker.end, marker.payload, previous_end))
         previous_end = marker.end
         if marker.code == 0xD9:
@@ -442,7 +479,11 @@ def _classify_trailing(tail: bytes) -> list[str]:
     kinds: list[str] = []
     embedded = tail.count(b"\xff\xd8\xff")
     if embedded:
-        kinds.append(f"{embedded} embedded JPEG image(s) (preview, depth map or MPF secondary image)")
+        # [0.2.1] "HDR gain map" added: Ultra HDR photos store it as a second
+        # JPEG after the primary image, so users should know what it is.
+        kinds.append(
+            f"{embedded} embedded JPEG image(s) (preview, HDR gain map, depth map or MPF secondary image)"
+        )
     ftyp = tail.find(b"ftyp")
     if 0 < ftyp <= len(tail) - 4:
         kinds.append("embedded video (e.g. Motion Photo)")
@@ -713,7 +754,8 @@ def _inspect_parsed(parsed: ParsedJPEG, path: str) -> Inspection:
     if parsed.trailing_size:
         tail = parsed.data[parsed.eoi_end:]
         trailing = TrailingData(parsed.eoi_end, parsed.trailing_size, _classify_trailing(tail))
-        risks.add(f"Data appended after the image ({parsed.trailing_size:,} bytes)")
+        if not trailing.harmless:  # [0.2.1 · FIX 6] zero padding is not a risk
+            risks.add(f"Data appended after the image ({parsed.trailing_size:,} bytes)")
 
     return Inspection(
         path=path,
@@ -832,15 +874,26 @@ def _build_sanitized(
 
     if parsed.trailing_size:
         tail = data[parsed.eoi_end:]
+        tail_kinds = _classify_trailing(tail)
         if options.strip_trailing_data:
-            kinds = "; ".join(_classify_trailing(tail))
-            removed[f"data after the image ({parsed.trailing_size:,} bytes: {kinds})"] += 1
+            removed[f"data after the image ({parsed.trailing_size:,} bytes: {'; '.join(tail_kinds)})"] += 1
+            if tail_kinds != ["zero padding"]:
+                # [0.2.1] Be upfront about a possible side effect. Embedded images
+                # or video are exactly what hides private content, so removing
+                # them is the point, but the user should know what else they were.
+                # (Worded with "if": this version cannot tell which kind it was.)
+                notes.append(
+                    "The removed data contained embedded image(s) or video. If this photo had an HDR "
+                    "gain map, a depth map (portrait mode) or a Motion Photo clip, those are gone: it "
+                    "now displays as a normal still photo. The picture itself is unchanged."
+                )
         else:
             parts.append(tail)
-            notes.append(
-                f"Data appended after the image ({parsed.trailing_size:,} bytes) was kept at "
-                "your request. It may contain hidden or private content."
-            )
+            if tail_kinds != ["zero padding"]:  # [0.2.1 · FIX 6] no scary note for plain padding
+                notes.append(
+                    f"Data appended after the image ({parsed.trailing_size:,} bytes) was kept at "
+                    "your request. It may contain hidden or private content."
+                )
 
     if rebuilt_orientation:
         notes.append(
@@ -886,39 +939,93 @@ _SIGNATURES = (
 )
 
 
+def _colour_digest(parsed: ParsedJPEG, include_icc: bool) -> str:
+    """SHA-256 over the kept, non-structural data that changes how colours look.
+
+    [0.2.1 · FIX 3] ``_image_digest`` only covers the structural segments and
+    the compressed image data, so it could not notice a change to the two
+    things we deliberately keep outside of that set:
+
+    * the Adobe APP14 colour-transform byte (wrong value = wrong RGB/CMYK
+      colours; we verified that altering it still gave a PASS), and
+    * the ICC profile (kept unchanged in Balanced mode).
+
+    It is computed with the very same selection rules the sanitizer uses
+    (first Adobe candidate, every ICC segment in file order), once on the
+    source and once on the output; both must match.
+    """
+    digest = hashlib.sha256()
+    components = _components(parsed)
+    for marker in parsed.markers:
+        if marker.code not in _STRUCTURAL and _is_adobe_candidate(marker, components):
+            digest.update(b"adobe-transform:" + marker.payload[11:12])
+            break
+    if include_icc:
+        for marker in parsed.markers:
+            if _is_icc(marker):
+                digest.update(b"icc:" + len(marker.payload).to_bytes(4, "big") + marker.payload)
+    return digest.hexdigest()
+
+
 def _verify(
     output: bytes,
     before: Inspection,
     after: Inspection,
     out_parsed: ParsedJPEG,
     options: SanitizeOptions,
+    source: ParsedJPEG,
 ) -> Verification:
     balanced = options.mode is PrivacyMode.BALANCED
     components = _components(out_parsed)
     residual: list[str] = []
-    allowed_exif = 0
-    allowed_icc = 0
+
+    # [0.2.1 · FIX 1 + 2] The raw signature scan used to run over the WHOLE
+    # output and then subtract the number of "expected" EXIF/ICC headers. That
+    # produced two false alarms that blocked legitimate files:
+    #   * FIX 1 - with "keep data after the image" the kept trailer (a Motion
+    #     Photo video, an MPF secondary JPEG with its own EXIF, ...) legitimately
+    #     contains signatures, so verification always failed.
+    #   * FIX 2 - a kept ICC profile may mention e.g. "http://ns.adobe.com" in
+    #     its own text, which was reported as leaked XMP.
+    # Now we build a "scan view": every byte of the output EXCEPT the payloads
+    # SafeShare deliberately kept (ICC profile, minimal EXIF, rebuilt Adobe flag)
+    # and the trailer the user chose to keep. Those are checked by other means
+    # (structure check below, colour digest in FIX 3, byte-for-byte trailer
+    # comparison). Everything else - entropy-coded data, the gaps between
+    # segments, structural segments and ANY segment we did not expect - is
+    # scanned, and nothing is "expected" to contain a signature any more.
+    scan_view = bytearray()
     for marker in out_parsed.markers:
+        scan_view += output[marker.gap_start:marker.start]  # image data before the marker
         if marker.code in _STRUCTURAL:
+            scan_view += output[marker.start:marker.end]
             continue
         if _is_canonical_adobe(marker, components):
             continue
-        if balanced and _is_icc(marker):
-            allowed_icc += 1
-            continue
-        if balanced and _is_minimal_exif(marker):
-            allowed_exif += 1
+        if balanced and (_is_icc(marker) or _is_minimal_exif(marker)):
             continue
         residual.append(_primary_label(marker))
-    if options.strip_trailing_data and out_parsed.trailing_size:
-        residual.append("data after the image")
+        scan_view += output[marker.start:marker.end]  # unexpected segment: must be clean
 
-    # Independent of the marker parser: scan the raw bytes for known signatures.
-    expected = {b"Exif\x00\x00": allowed_exif, b"ICC_PROFILE\x00": allowed_icc}
+    if options.strip_trailing_data:
+        if out_parsed.trailing_size:
+            residual.append("data after the image")
+    elif output[out_parsed.eoi_end:] != source.data[source.eoi_end:]:
+        # [0.2.1 · FIX 1] The kept trailer is not scanned, so make sure it is
+        # exactly what the source had: SafeShare must not alter or add to it.
+        residual.append("kept trailing data differs from the source")
+
     hits = []
     for signature, label in _SIGNATURES:
-        if output.count(signature) > expected.get(signature, 0):
+        if signature in scan_view:
             hits.append(label)
+
+    # [0.2.1 · FIX 3] In Maximum mode the ICC profile is removed on purpose, so
+    # it is excluded from BOTH digests; the structure check above already
+    # guarantees none is left in the output.
+    colour_identical = (
+        _colour_digest(source, include_icc=balanced) == _colour_digest(out_parsed, include_icc=balanced)
+    )
 
     return Verification(
         pixel_identical=before.image_digest == after.image_digest,
@@ -927,6 +1034,7 @@ def _verify(
         image_digest=after.image_digest,
         residual=sorted(set(residual)),
         signature_hits=hits,
+        colour_identical=colour_identical,
     )
 
 
@@ -943,7 +1051,7 @@ def sanitize_bytes(
     except JPEGFormatError as exc:
         raise VerificationError(f"The sanitized output could not be parsed: {exc}") from exc
     after = _inspect_parsed(out_parsed, "")
-    verification = _verify(output, before, after, out_parsed, options)
+    verification = _verify(output, before, after, out_parsed, options, parsed)
     result = SanitizeResult(before, after, verification, removed, notes, options)
     if not verification.passed:
         raise VerificationError(
@@ -953,7 +1061,27 @@ def sanitize_bytes(
     return output, result
 
 
-def _write_new_file_atomically(destination: Path, data: bytes) -> None:
+def _copy_permissions(source: Path) -> int:
+    """Permission bits for the sanitized copy, derived from the original.
+
+    [0.2.1 · FIX 5] The copy used to be created with a fixed 0o666 (before the
+    umask), so a private photo with mode 0600 became 0644: readable by every
+    other user of the machine. For a privacy tool the copy must never be more
+    open than the original. Details:
+
+    * only the read/write bits are copied (``& 0o666``): a photo should not
+      become executable (common on FAT/NTFS mounts that report 0755) and
+      setuid/setgid/sticky bits are never propagated;
+    * the owner write bit is forced on (``| 0o200``): the temporary file is
+      written through the descriptor ``os.open`` returns, and a read-only
+      copy would also be awkward to delete (and cannot be removed on Windows);
+    * ``os.open`` still applies the user's umask on top, so the copy can only
+      become stricter, never looser, than the original.
+    """
+    return (stat.S_IMODE(source.stat().st_mode) & 0o666) | 0o200
+
+
+def _write_new_file_atomically(destination: Path, data: bytes, mode: int = 0o666) -> None:
     """Write *data* to *destination* without ever exposing a partial file.
 
     The bytes go to a temporary file in the same folder first. The final step
@@ -963,7 +1091,7 @@ def _write_new_file_atomically(destination: Path, data: bytes) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp = destination.with_name(f".{destination.name}.{secrets.token_hex(6)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(temp, flags, 0o666)
+    fd = os.open(temp, flags, mode)  # [0.2.1 · FIX 5] was a hard-coded 0o666
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -996,7 +1124,7 @@ def sanitize_jpeg(
     data = _read_source(src)
     # Everything is validated and verified in memory before touching the disk.
     output, result = sanitize_bytes(data, options, path=str(src))
-    _write_new_file_atomically(dst, output)
+    _write_new_file_atomically(dst, output, mode=_copy_permissions(src))  # [0.2.1 · FIX 5]
 
     written = hashlib.sha256(dst.read_bytes()).hexdigest()
     if written != result.verification.output_sha256:

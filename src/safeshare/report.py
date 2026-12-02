@@ -40,7 +40,10 @@ def format_inspection(result: Inspection, title: str = "Inspection") -> str:
     if result.extra_details:
         lines += ["", "Other embedded details:"]
         lines += [f"  • {item}" for item in result.extra_details]
-    if result.trailing:
+    if result.trailing and result.trailing.harmless:
+        # [0.2.1 · FIX 6] one calm line instead of a warning block
+        lines += ["", f"After the image: {result.trailing.size:,} bytes of zero padding (harmless)."]
+    elif result.trailing:
         lines += [
             "",
             f"Data stored after the end of the image ({result.trailing.size:,} bytes):",
@@ -85,6 +88,9 @@ def format_sanitization(result: SanitizeResult) -> str:
         "",
         "Verification (done before the file was written):",
         _check(check.pixel_identical, "Image data is byte-for-byte identical to the original."),
+        # [0.2.1 · FIX 3] shown to the user because it is now part of the proof
+        _check(check.colour_identical,
+               "Colour information that was kept (Adobe flag; ICC profile in Balanced mode) is unchanged."),
         _check(not check.residual, "No metadata segments other than the allowed ones remain."),
         _check(not check.signature_hits, "A raw byte scan (independent of the parser) found no metadata signatures."),
         "",

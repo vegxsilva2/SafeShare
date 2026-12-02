@@ -1,22 +1,14 @@
 from __future__ import annotations
 
-import queue
-import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from safeshare.jpeg import (
-    JPEGFormatError,
-    PrivacyMode,
-    SanitizeOptions,
-    VerificationError,
-    inspect_jpeg,
-    sanitize_jpeg,
-)
+from safeshare.jpeg import PrivacyMode, SanitizeOptions, inspect_jpeg, sanitize_jpeg
 from safeshare.report import MODE_LABELS, format_inspection, format_sanitization
+from safeshare.ui.worker import BackgroundRunner  # [0.2.1 · FIX 7] thread logic lives outside Tk
 
 MODE_HELP = {
     PrivacyMode.BALANCED: (
@@ -42,9 +34,9 @@ class SafeShareApp(ctk.CTk):
 
         self.selected_path: Path | None = None
         self.last_inspection = None
-        # Worker threads never touch Tk: they post results here and the main
-        # thread polls the queue.
-        self._results: queue.Queue = queue.Queue()
+        # Worker threads never touch Tk: they post results to this runner and
+        # the main thread collects them from a timer (see _poll_results).
+        self._runner = BackgroundRunner()
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(3, weight=1)
@@ -143,31 +135,22 @@ class SafeShareApp(ctk.CTk):
         self.status.configure(text=status)
 
     def _run_in_background(self, work, on_success, on_success_status: str) -> None:
-        def runner() -> None:
-            try:
-                self._results.put(("ok", work(), on_success, on_success_status))
-            except VerificationError as exc:
-                self._results.put(("error", f"The sanitized copy failed verification and was NOT saved.\n\n{exc}", None, ""))
-            except (OSError, JPEGFormatError, ValueError) as exc:
-                self._results.put(("error", str(exc), None, ""))
-            except Exception as exc:  # never let a worker die silently
-                self._results.put(("error", f"Unexpected error: {exc!r}", None, ""))
+        self._runner.submit(work, on_success, on_success_status)
 
-        threading.Thread(target=runner, daemon=True).start()
+    def _show_error(self, message: str) -> None:
+        self._busy(False, "Operation failed")  # always give the buttons back first
+        messagebox.showerror("SafeShare", message)
 
     def _poll_results(self) -> None:
+        # [0.2.1 · FIX 7] The timer is re-armed in a ``finally``. Before, an
+        # exception raised by a result handler skipped the ``self.after`` at the
+        # end of this method: polling stopped for good and the window stayed
+        # "busy" with disabled buttons. Now, whatever happens while handling
+        # results, the next poll is always scheduled.
         try:
-            while True:
-                kind, payload, on_success, status = self._results.get_nowait()
-                if kind == "ok":
-                    on_success(payload)
-                    self._busy(False, status)
-                else:
-                    self._busy(False, "Operation failed")
-                    messagebox.showerror("SafeShare", payload)
-        except queue.Empty:
-            pass
-        self.after(100, self._poll_results)
+            self._runner.drain(finish=lambda status: self._busy(False, status), fail=self._show_error)
+        finally:
+            self.after(100, self._poll_results)
 
     # ----- actions -----------------------------------------------------------
 
