@@ -1,0 +1,146 @@
+name: release
+
+# Builds SafeShare executables for Linux, Windows and macOS and, when a version
+# tag is pushed, publishes them in a GitHub Release together with SHA-256 sums.
+#
+#   Publish:  git tag v0.3.0 && git push origin v0.3.0
+#   Dry run:  Actions > release > "Run workflow" (builds and uploads artifacts,
+#             publishes nothing). Do this first and fix whatever it reports.
+#
+# PyInstaller cannot cross-compile: each system is built on its own runner.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest Ubuntu LTS runner: binaries only run on systems whose glibc is
+          # at least as new as the one they were built on.
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: windows-latest, name: windows-x86_64 }
+          # Apple Silicon. Intel Macs need their own build (see the guide).
+          - { os: macos-latest, name: macos-arm64 }
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check that tkinter is available
+        shell: bash
+        run: python -c "import tkinter; print('tk', tkinter.TkVersion)"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run the test suite
+        shell: bash
+        run: python -m unittest discover -s tests
+
+      - name: Build the desktop app
+        shell: bash
+        run: |
+          # macOS: a .app bundle (one folder). Windows/Linux: a single file.
+          if [ "$RUNNER_OS" = "macOS" ]; then MODE="--onedir"; else MODE="--onefile"; fi
+          pyinstaller --noconfirm --clean $MODE --windowed \
+            --name SafeShare --collect-all customtkinter src/main.py
+
+      - name: Build the command-line tool
+        shell: bash
+        run: |
+          # A separate, console-mode executable: a --windowed app prints nothing.
+          pyinstaller --noconfirm --clean --onefile --name safeshare-cli \
+            --exclude-module customtkinter --exclude-module tkinter src/main.py
+
+      - name: Smoke-test the command-line binary
+        shell: bash
+        run: |
+          EXE=dist/safeshare-cli
+          if [ "$RUNNER_OS" = "Windows" ]; then EXE=dist/safeshare-cli.exe; fi
+          "$EXE" --version
+          "$EXE" inspect tests/fixtures/rgb_baseline.jpg > /dev/null
+          "$EXE" clean tests/fixtures/rgb_icc.jpg -o "$RUNNER_TEMP/smoke_out.jpg" | grep -q "PASS"
+
+      - name: Package
+        shell: bash
+        run: |
+          NAME="SafeShare-${VERSION}-${{ matrix.name }}"
+          EXT=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          mkdir -p "out/$NAME"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cp -R dist/SafeShare.app "out/$NAME/"
+          else
+            cp "dist/SafeShare$EXT" "out/$NAME/"
+          fi
+          cp "dist/safeshare-cli$EXT" "out/$NAME/"
+          cp LICENSE README.md "out/$NAME/"
+          {
+            echo "commit:  $GITHUB_SHA"
+            echo "ref:     $GITHUB_REF"
+            echo "runner:  $RUNNER_OS $RUNNER_ARCH"
+            echo "python:  $(python --version 2>&1)"
+            echo "pyinstaller: $(pyinstaller --version)"
+            echo "--- pip freeze"
+            python -m pip freeze
+          } > "out/$NAME/BUILD-INFO.txt"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (cd out && 7z a "$NAME.zip" "$NAME" > /dev/null)
+          else
+            tar -czf "out/$NAME.tar.gz" -C out "$NAME"
+          fi
+          rm -rf "out/$NAME"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            out/*.zip
+            out/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Compute SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "SafeShare $GITHUB_REF_NAME" \
+            --generate-notes
